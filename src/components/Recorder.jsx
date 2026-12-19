@@ -31,6 +31,8 @@ import {
 import {
   ensureFFmpegLoaded,
   isFFmpegLoaded,
+  isFFmpegCached,
+  cacheFFmpegCore,
   encodeTimelapse,
 } from '../utils/ffmpegEncoder';
 
@@ -67,7 +69,7 @@ function createWorkerTimer(intervalMs, onTick) {
   };
 }
 
-export default function Recorder() {
+export default function Recorder({ offlineReady = false, updateReady = false }) {
   const [presetIndex, setPresetIndex] = useState(1); // Medium
   const [speedIndex, setSpeedIndex] = useState(3); // 10x
   const [hidePreview, setHidePreview] = useState(false);
@@ -77,7 +79,8 @@ export default function Recorder() {
   const [errorMsg, setErrorMsg] = useState('');
 
   const [encoderReady, setEncoderReady] = useState(() => isFFmpegLoaded());
-  const [isPreloading, setIsPreloading] = useState(false);
+  const [ffmpegCached, setFfmpegCached] = useState(false);
+  const [isCaching, setIsCaching] = useState(false);
   const [encodeStatus, setEncodeStatus] = useState('');
   const [encodeProgress, setEncodeProgress] = useState(0);
 
@@ -514,19 +517,56 @@ export default function Recorder() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isRecordingActive, handleTogglePause]);
 
-  const handlePreload = useCallback(async () => {
-    if (isPreloading || encoderReady) return;
-    setIsPreloading(true);
+  // Auto-cache FFmpeg WASM core locally on PC first load (and silently verify when online)
+  useEffect(() => {
+    let active = true;
+
+    async function syncFFmpegCache() {
+      const cached = await isFFmpegCached();
+      if (!active) return;
+      if (cached) {
+        setFfmpegCached(true);
+        // Lightweight online ETag check — replaces cache only if remote file changed
+        if (navigator.onLine) {
+          cacheFFmpegCore().catch(() => {});
+        }
+        return;
+      }
+
+      if (!navigator.onLine) return;
+      setIsCaching(true);
+      try {
+        await cacheFFmpegCore();
+        if (active) setFfmpegCached(true);
+      } catch (err) {
+        console.warn('[FFmpeg] Background cache skipped:', err);
+      } finally {
+        if (active) setIsCaching(false);
+      }
+    }
+
+    syncFFmpegCache();
+    window.addEventListener('online', syncFFmpegCache);
+    return () => {
+      active = false;
+      window.removeEventListener('online', syncFFmpegCache);
+    };
+  }, []);
+
+  const handleCacheOrPreload = useCallback(async () => {
+    if (isCaching || encoderReady) return;
+    setIsCaching(true);
     setErrorMsg('');
     try {
       await ensureFFmpegLoaded();
+      setFfmpegCached(true);
       setEncoderReady(true);
     } catch (err) {
-      setErrorMsg(err?.message || 'Failed to load FFmpeg.');
+      setErrorMsg(err?.message || 'Failed to cache FFmpeg.');
     } finally {
-      setIsPreloading(false);
+      setIsCaching(false);
     }
-  }, [isPreloading, encoderReady]);
+  }, [isCaching, encoderReady]);
 
   const handleDownloadMp4 = useCallback(() => {
     if (!outputUrl) return;
@@ -594,21 +634,43 @@ export default function Recorder() {
   const speedFill = `${(speedIndex / (TIMELAPSE_SPEEDS.length - 1)) * 100}%`;
   const presetFill = `${(presetIndex / (ENCODING_PRESETS.length - 1)) * 100}%`;
 
+  const handleApplyUpdate = useCallback(() => {
+    window.location.reload();
+  }, []);
+
+  // Auto-reload to apply a freshly synced website cache only when completely idle
+  useEffect(() => {
+    if (updateReady && phase === 'idle' && !hasRawCapture) {
+      window.location.reload();
+    }
+  }, [updateReady, phase, hasRawCapture]);
+
   const topbarChip = encoderReady ? (
     <span className="status-chip ready">
       <CheckCircle2 size={13} />
-      FFmpeg Ready
+      {offlineReady ? 'Offline Ready' : 'FFmpeg Ready'}
     </span>
+  ) : ffmpegCached ? (
+    <button
+      type="button"
+      className="status-chip ready status-chip-btn"
+      onClick={handleCacheOrPreload}
+      disabled={isCaching}
+      title="FFmpeg is cached locally — click to initialize in memory"
+    >
+      <CheckCircle2 size={13} />
+      {offlineReady ? 'Offline Ready' : 'FFmpeg Cached'}
+    </button>
   ) : (
     <button
       type="button"
       className="status-chip status-chip-btn"
-      onClick={handlePreload}
-      disabled={isPreloading}
-      title="Preload FFmpeg WASM encoder"
+      onClick={handleCacheOrPreload}
+      disabled={isCaching}
+      title="Cache FFmpeg WASM locally for offline use"
     >
-      {isPreloading ? <Loader2 size={13} className="spin" /> : <Cpu size={13} />}
-      {isPreloading ? 'Loading...' : 'Preload FFmpeg'}
+      {isCaching ? <Loader2 size={13} className="spin" /> : <Cpu size={13} />}
+      {isCaching ? 'Caching FFmpeg...' : 'Cache FFmpeg'}
     </button>
   );
 
@@ -621,7 +683,20 @@ export default function Recorder() {
           </div>
           <span>Timelapse</span>
         </div>
-        <div className="topbar-right">{topbarChip}</div>
+        <div className="topbar-right">
+          {updateReady && (
+            <button
+              type="button"
+              className="status-chip update status-chip-btn"
+              onClick={handleApplyUpdate}
+              title="New version cached — click to refresh"
+            >
+              <RefreshCw size={12} />
+              Update
+            </button>
+          )}
+          {topbarChip}
+        </div>
       </header>
 
       <main className="workspace">

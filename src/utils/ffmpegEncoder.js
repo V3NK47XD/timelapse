@@ -1,21 +1,233 @@
 import { FFmpeg } from '@ffmpeg/ffmpeg';
-import { toBlobURL } from '@ffmpeg/util';
 import { OUTPUT_FPS } from './timelapseConfig';
 
 const CORE_VERSION = '0.12.10';
+const FFMPEG_CACHE_PREFIX = 'timelapse-ffmpeg-';
+const FFMPEG_CACHE_NAME = `${FFMPEG_CACHE_PREFIX}${CORE_VERSION}`;
+
 const CORE_CDN_BASES = [
   `https://cdn.jsdelivr.net/npm/@ffmpeg/core@${CORE_VERSION}/dist/esm`,
   `https://unpkg.com/@ffmpeg/core@${CORE_VERSION}/dist/esm`,
 ];
 
+const CORE_FILES = [
+  { name: 'ffmpeg-core.js', mime: 'text/javascript' },
+  { name: 'ffmpeg-core.wasm', mime: 'application/wasm' },
+];
+
 let ffmpegInstance = null;
 let loadPromise = null;
+let cachePromise = null;
 let currentProgressHandler = null;
 let currentLogHandler = null;
 
+function cacheKeyFor(name) {
+  // Stable canonical same-origin key inside Cache Storage so any CDN mirror hits the same entry
+  const origin = typeof self !== 'undefined' && self.location ? self.location.origin : 'https://local.timelapse';
+  return `${origin}/__ffmpeg_cache__/${CORE_VERSION}/${name}`;
+}
+
+async function cleanupOldFFmpegCaches() {
+  if (typeof caches === 'undefined') return;
+  try {
+    const keys = await caches.keys();
+    await Promise.all(
+      keys
+        .filter((k) => k.startsWith(FFMPEG_CACHE_PREFIX) && k !== FFMPEG_CACHE_NAME)
+        .map((k) => caches.delete(k))
+    );
+  } catch {
+    // Ignore storage cleanup errors
+  }
+}
+
 /**
- * Lazily loads single-threaded @ffmpeg/core so it works on GitHub Pages
- * and any static host without COOP/COEP headers or SharedArrayBuffer.
+ * Checks whether both FFmpeg core files are already persisted in local Cache Storage.
+ */
+export async function isFFmpegCached() {
+  if (typeof caches === 'undefined') return false;
+  try {
+    const cache = await caches.open(FFMPEG_CACHE_NAME);
+    const matches = await Promise.all(
+      CORE_FILES.map((file) => cache.match(cacheKeyFor(file.name)))
+    );
+    return matches.every(Boolean);
+  } catch {
+    return false;
+  }
+}
+
+async function fetchAndCacheFile(cache, file, baseURL) {
+  const remoteURL = `${baseURL}/${file.name}`;
+  const resp = await fetch(remoteURL, { mode: 'cors', cache: 'no-cache' });
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status} for ${file.name}`);
+  }
+  const buffer = await resp.arrayBuffer();
+  if (!buffer || buffer.byteLength === 0) {
+    throw new Error(`Empty response for ${file.name}`);
+  }
+
+  const headers = new Headers({
+    'Content-Type': file.mime,
+    'Content-Length': String(buffer.byteLength),
+    'X-FFmpeg-Source': remoteURL,
+  });
+  const etag = resp.headers.get('etag');
+  if (etag) headers.set('X-FFmpeg-Etag', etag);
+
+  const stored = new Response(buffer, { status: 200, headers });
+  if (cache) {
+    await cache.put(cacheKeyFor(file.name), stored.clone());
+  }
+  return new Blob([buffer], { type: file.mime });
+}
+
+/**
+ * Lightweight online check: compares cached ETag against CDN HEAD header.
+ * Returns true if the remote file appears to have changed.
+ */
+async function checkRemoteChanged(cache, file) {
+  try {
+    const cached = await cache.match(cacheKeyFor(file.name));
+    if (!cached) return true;
+    const storedEtag = cached.headers.get('x-ffmpeg-etag');
+    const sourceUrl = cached.headers.get('x-ffmpeg-source');
+    if (!storedEtag || !sourceUrl) return false;
+
+    const head = await fetch(sourceUrl, { method: 'HEAD', mode: 'cors', cache: 'no-store' });
+    if (!head.ok) return false;
+    const remoteEtag = head.headers.get('etag');
+    if (!remoteEtag) return false;
+    return remoteEtag !== storedEtag;
+  } catch {
+    // Offline or CORS HEAD blocked — keep using valid local cache
+    return false;
+  }
+}
+
+/**
+ * Downloads (or refreshes if changed online) FFmpeg core files into local Cache Storage.
+ * Safe to call repeatedly — deduplicated via `cachePromise`.
+ */
+export async function cacheFFmpegCore({ onStatus, forceRefresh = false } = {}) {
+  if (cachePromise) return cachePromise;
+
+  cachePromise = (async () => {
+    const hasCacheApi = typeof caches !== 'undefined';
+    const cache = hasCacheApi ? await caches.open(FFMPEG_CACHE_NAME) : null;
+
+    if (cache) {
+      await cleanupOldFFmpegCaches();
+    }
+
+    const alreadyCached = hasCacheApi ? await isFFmpegCached() : false;
+    if (alreadyCached && !forceRefresh) {
+      if (typeof navigator !== 'undefined' && navigator.onLine && cache) {
+        const changes = await Promise.all(
+          CORE_FILES.map((file) => checkRemoteChanged(cache, file))
+        );
+        if (!changes.some(Boolean)) {
+          return true;
+        }
+        onStatus?.('Updating cached FFmpeg');
+      } else {
+        return true;
+      }
+    }
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      if (alreadyCached) return true;
+      throw new Error('Offline — connect once to cache FFmpeg locally.');
+    }
+
+    onStatus?.('Caching FFmpeg locally');
+    let lastError = null;
+    for (const baseURL of CORE_CDN_BASES) {
+      try {
+        await Promise.all(
+          CORE_FILES.map((file) => fetchAndCacheFile(cache, file, baseURL))
+        );
+        return true;
+      } catch (err) {
+        lastError = err;
+        console.warn(`[FFmpeg Cache] Failed from ${baseURL}:`, err);
+      }
+    }
+
+    // If refresh failed but we already have a working local copy, keep it
+    if (alreadyCached) return true;
+    throw new Error(
+      `Failed to cache FFmpeg WASM. ${lastError?.message || 'Check connection and retry.'}`
+    );
+  })();
+
+  try {
+    return await cachePromise;
+  } finally {
+    cachePromise = null;
+  }
+}
+
+async function getCoreBlobURLs({ onStatus }) {
+  const hasCacheApi = typeof caches !== 'undefined';
+
+  if (hasCacheApi) {
+    const cache = await caches.open(FFMPEG_CACHE_NAME);
+    const cachedPairs = await Promise.all(
+      CORE_FILES.map(async (file) => ({
+        file,
+        resp: await cache.match(cacheKeyFor(file.name)),
+      }))
+    );
+
+    if (cachedPairs.every((p) => Boolean(p.resp))) {
+      // Serve immediately from local Cache Storage (works 100% offline!)
+      const urls = {};
+      for (const { file, resp } of cachedPairs) {
+        const blob = new Blob([await resp.arrayBuffer()], { type: file.mime });
+        urls[file.name] = URL.createObjectURL(blob);
+      }
+      return urls;
+    }
+
+    // Not cached yet — fetch and cache persistently
+    await cacheFFmpegCore({ onStatus });
+    const urls = {};
+    for (const file of CORE_FILES) {
+      const resp = await cache.match(cacheKeyFor(file.name));
+      if (!resp) {
+        throw new Error(`Missing cached file: ${file.name}`);
+      }
+      const blob = new Blob([await resp.arrayBuffer()], { type: file.mime });
+      urls[file.name] = URL.createObjectURL(blob);
+    }
+    return urls;
+  }
+
+  // Fallback for browsers without Cache Storage API
+  let lastError = null;
+  for (const baseURL of CORE_CDN_BASES) {
+    try {
+      onStatus?.('Loading FFmpeg WASM');
+      const urls = {};
+      for (const file of CORE_FILES) {
+        const blob = await fetchAndCacheFile(null, file, baseURL);
+        urls[file.name] = URL.createObjectURL(blob);
+      }
+      return urls;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw new Error(
+    `Failed to load FFmpeg WASM. ${lastError?.message || 'Check connection.'}`
+  );
+}
+
+/**
+ * Lazily loads single-threaded @ffmpeg/core from local Cache Storage (downloading once if missing).
+ * Runs on GitHub Pages without COOP/COEP headers or SharedArrayBuffer.
  */
 export async function ensureFFmpegLoaded({ onStatus } = {}) {
   if (ffmpegInstance && ffmpegInstance.loaded) {
@@ -26,6 +238,7 @@ export async function ensureFFmpegLoaded({ onStatus } = {}) {
   }
 
   loadPromise = (async () => {
+    const urls = await getCoreBlobURLs({ onStatus });
     const ffmpeg = new FFmpeg();
 
     ffmpeg.on('progress', ({ progress }) => {
@@ -40,31 +253,21 @@ export async function ensureFFmpegLoaded({ onStatus } = {}) {
       }
     });
 
-    let lastError = null;
-    for (const baseURL of CORE_CDN_BASES) {
-      try {
-        onStatus?.('Loading FFmpeg WASM');
-        const [coreURL, wasmURL] = await Promise.all([
-          toBlobURL(`${baseURL}/ffmpeg-core.js`, 'text/javascript'),
-          toBlobURL(`${baseURL}/ffmpeg-core.wasm`, 'application/wasm'),
-        ]);
-        onStatus?.('Initializing encoder');
-        await ffmpeg.load({ coreURL, wasmURL });
-        ffmpegInstance = ffmpeg;
-        return ffmpeg;
-      } catch (err) {
-        lastError = err;
-        console.warn(`[FFmpeg] Failed loading from ${baseURL}:`, err);
-      }
-    }
-
-    loadPromise = null;
-    throw new Error(
-      `Failed to load FFmpeg WASM. ${lastError?.message || 'Check connection and retry.'}`
-    );
+    onStatus?.('Initializing encoder');
+    await ffmpeg.load({
+      coreURL: urls['ffmpeg-core.js'],
+      wasmURL: urls['ffmpeg-core.wasm'],
+    });
+    ffmpegInstance = ffmpeg;
+    return ffmpeg;
   })();
 
-  return loadPromise;
+  try {
+    return await loadPromise;
+  } catch (err) {
+    loadPromise = null;
+    throw err;
+  }
 }
 
 export function isFFmpegLoaded() {

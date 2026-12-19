@@ -129,6 +129,12 @@ body {
   color: #34d399;
 }
 
+.status-chip.update {
+  border-color: rgba(56, 189, 248, 0.4);
+  background: rgba(56, 189, 248, 0.12);
+  color: #38bdf8;
+}
+
 .status-chip-btn {
   cursor: pointer;
   transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
