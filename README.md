@@ -18,10 +18,10 @@ npm install
 npm run dev
 ```
 
-## Build
+## Build & Deploy
 
 ```bash
 npm run build
 ```
 
-Deploys automatically to GitHub Pages on push to `main`.
+Commit the updated `dist/` folder and push to `main`. GitHub Actions deploys the prebuilt `dist/` folder directly to GitHub Pages (no CI build step).
