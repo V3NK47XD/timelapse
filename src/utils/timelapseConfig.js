@@ -21,6 +21,9 @@ export const ENCODING_PRESETS = [
     maxHeight: 720,
     jpegQuality: 0.72,
     recorderBitrate: 2_500_000,
+    latencyMode: 'realtime',
+    hardwarePref: 'prefer-hardware',
+    gpuPower: 'low-power',
     accent: '#10b981',
   },
   {
@@ -33,6 +36,9 @@ export const ENCODING_PRESETS = [
     maxHeight: 1080,
     jpegQuality: 0.85,
     recorderBitrate: 5_000_000,
+    latencyMode: 'quality',
+    hardwarePref: 'prefer-hardware',
+    gpuPower: 'default',
     accent: '#f59e0b',
   },
   {
@@ -44,7 +50,10 @@ export const ENCODING_PRESETS = [
     maxWidth: 2560,
     maxHeight: 1440,
     jpegQuality: 0.92,
-    recorderBitrate: 8_000_000,
+    recorderBitrate: 10_000_000,
+    latencyMode: 'quality',
+    hardwarePref: 'prefer-hardware',
+    gpuPower: 'high-performance',
     accent: '#f43f5e',
   },
 ];

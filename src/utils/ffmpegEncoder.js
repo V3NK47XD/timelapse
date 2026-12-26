@@ -274,6 +274,202 @@ export function isFFmpegLoaded() {
   return Boolean(ffmpegInstance && ffmpegInstance.loaded);
 }
 
+/**
+ * Creates a live chunked FFmpeg WASM encoding session for browsers without
+ * WebCodecs H.264 support. Encodes rolling batches of frames into MP4 segments
+ * during recording, then concatenates them near-instantly with `-c copy` on Stop.
+ */
+export function createLiveFfmpegSession({
+  width,
+  height,
+  preset,
+  fps = OUTPUT_FPS,
+  batchSize = 60,
+  onStatus,
+  onStats,
+}) {
+  let pendingFrames = [];
+  let segments = [];
+  let encodedFrames = 0;
+  let encodedBytes = 0;
+  let segmentIndex = 0;
+  let chain = Promise.resolve();
+  let aborted = false;
+
+  const canvas =
+    typeof OffscreenCanvas !== 'undefined'
+      ? new OffscreenCanvas(width, height)
+      : Object.assign(document.createElement('canvas'), { width, height });
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  async function encodeBatch(blobs) {
+    if (aborted || blobs.length === 0) return;
+    const ffmpeg = await ensureFFmpegLoaded({ onStatus });
+    if (aborted) return;
+
+    const segName = `seg_${String(segmentIndex).padStart(4, '0')}.mp4`;
+    segmentIndex += 1;
+
+    const written = [];
+    try {
+      for (let i = 0; i < blobs.length; i += 1) {
+        const name = `b_${segmentIndex}_${String(i + 1).padStart(4, '0')}.jpg`;
+        const buf = new Uint8Array(await blobs[i].arrayBuffer());
+        await ffmpeg.writeFile(name, buf);
+        written.push(name);
+      }
+
+      const args = [
+        '-framerate',
+        String(fps),
+        '-i',
+        `b_${segmentIndex}_%04d.jpg`,
+        '-vf',
+        `scale=${width}:${height}`,
+        '-c:v',
+        'libx264',
+        '-preset',
+        preset.ffmpegPreset,
+        '-crf',
+        String(preset.crf),
+        '-pix_fmt',
+        'yuv420p',
+        '-g',
+        String(fps * 2),
+        '-sc_threshold',
+        '0',
+        '-video_track_timescale',
+        '15360',
+        '-y',
+        segName,
+      ];
+
+      const exitCode = await ffmpeg.exec(args);
+      if (exitCode !== 0) {
+        throw new Error(`FFmpeg segment encode failed (code ${exitCode}).`);
+      }
+
+      const segData = await ffmpeg.readFile(segName);
+      encodedBytes += segData.byteLength || segData.length || 0;
+      encodedFrames += blobs.length;
+      segments.push(segName);
+      onStats?.({ encodedFrames, encodedBytes });
+    } finally {
+      for (const file of written) {
+        await safeDelete(ffmpeg, file);
+      }
+    }
+  }
+
+  function scheduleFlush() {
+    if (pendingFrames.length === 0) return;
+    const batch = pendingFrames;
+    pendingFrames = [];
+    chain = chain.then(() => encodeBatch(batch));
+  }
+
+  async function frameToJpegBlob(video) {
+    ctx.drawImage(video, 0, 0, width, height);
+    if (typeof canvas.convertToBlob === 'function') {
+      return canvas.convertToBlob({ type: 'image/jpeg', quality: preset.jpegQuality });
+    }
+    return new Promise((resolve) => {
+      canvas.toBlob(resolve, 'image/jpeg', preset.jpegQuality);
+    });
+  }
+
+  return {
+    engine: 'ffmpeg-live',
+    usesWebGpu: false,
+    scalerMode: 'canvas2d',
+    get encodedFrames() {
+      return encodedFrames;
+    },
+    get encodedBytes() {
+      return encodedBytes;
+    },
+    async captureFrame(video) {
+      if (aborted || !video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+        return false;
+      }
+      const blob = await frameToJpegBlob(video);
+      if (!blob || aborted) return false;
+      pendingFrames.push(blob);
+      if (pendingFrames.length >= batchSize) {
+        scheduleFlush();
+      }
+      return true;
+    },
+    async finalize() {
+      scheduleFlush();
+      await chain;
+
+      if (aborted) throw new Error('Recording aborted.');
+      if (segments.length === 0) {
+        throw new Error('No frames captured.');
+      }
+
+      const ffmpeg = await ensureFFmpegLoaded({ onStatus });
+      const outputName = 'live_final.mp4';
+      const concatName = 'live_concat.txt';
+
+      try {
+        let finalFile = segments[0];
+        if (segments.length > 1) {
+          onStatus?.('Merging live segments');
+          const listContent = segments.map((s) => `file '${s}'`).join('\n');
+          await ffmpeg.writeFile(concatName, new TextEncoder().encode(listContent));
+          const exitCode = await ffmpeg.exec([
+            '-f',
+            'concat',
+            '-safe',
+            '0',
+            '-i',
+            concatName,
+            '-c',
+            'copy',
+            '-movflags',
+            '+faststart',
+            '-y',
+            outputName,
+          ]);
+          if (exitCode !== 0) {
+            throw new Error(`FFmpeg concat failed (code ${exitCode}).`);
+          }
+          finalFile = outputName;
+        }
+
+        const data = await ffmpeg.readFile(finalFile);
+        const mp4Bytes = data instanceof Uint8Array ? data.slice() : new Uint8Array(data);
+        return {
+          blob: new Blob([mp4Bytes], { type: 'video/mp4' }),
+          encodedFrames,
+        };
+      } finally {
+        await safeDelete(ffmpeg, concatName);
+        await safeDelete(ffmpeg, outputName);
+        for (const s of segments) {
+          await safeDelete(ffmpeg, s);
+        }
+        segments = [];
+      }
+    },
+    abort() {
+      aborted = true;
+      pendingFrames = [];
+      if (ffmpegInstance && ffmpegInstance.loaded && segments.length > 0) {
+        const toDelete = [...segments];
+        segments = [];
+        chain = chain.then(async () => {
+          for (const s of toDelete) {
+            await safeDelete(ffmpegInstance, s);
+          }
+        });
+      }
+    },
+  };
+}
+
 async function safeDelete(ffmpeg, filename) {
   try {
     await ffmpeg.deleteFile(filename);
